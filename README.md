@@ -50,8 +50,10 @@ Google Drive and OneDrive.
 **In the bar** — a monochrome *outline* cloud, stroked to sit at the same weight
 as its neighbours. A small arrow appears inside it while an upload is in flight;
 the mark becomes `cloud-off-outline` when a drive is not carrying data (stopped,
-or signed out); and an urgent `!` badge appears only for a genuine fault. Colour
-is never used for an ordinary "on" state, so a healthy machine has a quiet bar.
+or signed out); and an urgent `!` badge appears only for a genuine fault. A
+file that has already failed and is only waiting to retry is one of those: the
+arrow stays off, the badge comes on, and the panel names the file and the last
+error. Colour is never used for an ordinary "on" state, so a healthy machine has a quiet bar.
 
 The first version used Font Awesome's *solid* cloud and was visibly the boldest
 thing on the bar — every neighbour (bluetooth, the globe, Wi-Fi, the WireGuard
@@ -79,6 +81,8 @@ different remedy:
 |---|---|---|
 | Remote missing | the unit's remote is no longer in `rclone.conf`, usually renamed | move or disable the unit (below) |
 | Up to date | mounted, responsive, writable | — |
+| Uploading | a file is transferring, or waiting for its first attempt | — |
+| Upload failing | a queued file has already failed at least once and is waiting out its retry | — |
 | Sign-in expired | the OAuth refresh token is dead | Sign in again |
 | Clock is wrong | `invalid_grant`, but NTP is not synced | wait (self-heals) |
 | Cannot start | systemd refused it — usually the mount directory is missing | Create folder and start |
@@ -260,8 +264,10 @@ letting an absent capability read as a healthy drive with nothing going on.
 
 ## Deliberately not built
 
-- **Per-file sync ticks.** rclone exposes no per-file state for a mounted VFS;
-  a green tick per file would be decoration, not information.
+- **Per-file sync ticks.** rclone exposes no per-file state for a file that
+  uploaded cleanly. A green tick per file would be decoration. The upload
+  queue does name files that have failed and are waiting to retry, and the
+  panel lists those.
 - **Pause sync.** There is no honest rclone analogue. `core/bwlimit` throttles
   but does not pause, and it silently resets on every mount restart. A pause
   button that quietly does nothing is worse than no pause button.

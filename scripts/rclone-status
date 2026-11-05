@@ -24,6 +24,11 @@ obvious sources lie:
   * A mount can be up, responsive and read-only, and every save to it fails
     silently. /proc/mounts field 4 already carries rw/ro; throwing it away buys
     nothing.
+  * `uploadsQueued` counts every file waiting to be sent, including one that
+    has already failed and is sitting out its retry delay. `vfs/stats` cannot
+    tell those apart. `vfs/queue` can: a failed file has `tries` >= 1 and
+    `uploading` false. Calling that "Uploading" is how a dead retry sits on
+    the bar for days. `core/stats` `lastError` is the most recent reason.
   * `invalid_grant` means the OAuth refresh token is dead AND ALSO means the
     system clock is wrong -- the same literal string for a fault the user must
     fix and one that fixes itself. timedatectl separates them.
@@ -406,6 +411,31 @@ def rc_call(sock, method, timeout=4):
         return None
 
 
+def failing_uploads(queue):
+    """Files waiting to retry after a failed attempt.
+
+    A file queued for its first send has `tries` 0. Once an attempt has failed,
+    `tries` is at least 1 and `uploading` is false until the delay expires.
+    That is a failure waiting out a backoff, not a transfer in progress.
+    """
+    if not isinstance(queue, dict):
+        return []
+    out = []
+    for item in queue.get("queue") or []:
+        if not isinstance(item, dict) or item.get("uploading"):
+            continue
+        tries = item.get("tries") or 0
+        if not isinstance(tries, int) or tries < 1:
+            continue
+        out.append({
+            "name": item.get("name") or "",
+            "size": item.get("size"),
+            "tries": tries,
+            "delay": item.get("delay") if isinstance(item.get("delay"), int) else 0,
+        })
+    return out
+
+
 def fetch_quota(name, prev, force=False):
     """Cached `rclone about`. Returns the quota dict and whether it is fresh.
 
@@ -569,11 +599,14 @@ def classify(r, prev, now_mono):
 # or main() can produce must appear here: a missing key falls through to the
 # .get() default and would take its precedence by accident rather than by
 # decision. "uploading" outranks the quiet states because it is the transient
-# one worth showing; "full" sits with the faults because it needs the user.
+# one worth showing. "retrying" outranks it: a failed upload waiting out its
+# delay needs the user, and must not look like a slow transfer. "full" sits
+# with the faults because it needs the user.
 RANK = {"ok": 0, "starting": 1, "throttled": 1, "stopped": 2, "unknown": 2,
-        "uploading": 3, "readonly": 5, "full": 6, "failed": 6, "hung": 7,
-        "blocked": 7, "clock": 8, "auth": 9, "orphaned": 10}
-FAULTS = {"readonly", "failed", "hung", "blocked", "clock", "auth", "full", "orphaned"}
+        "uploading": 3, "retrying": 4, "readonly": 5, "full": 6, "failed": 6,
+        "hung": 7, "blocked": 7, "clock": 8, "auth": 9, "orphaned": 10}
+FAULTS = {"retrying", "readonly", "failed", "hung", "blocked", "clock", "auth",
+          "full", "orphaned"}
 # "unconfigured" (a remote with no unit) is left out of RANK on purpose. Those
 # rows never take part in the aggregate; see main().
 
@@ -730,18 +763,34 @@ def main():
                     "uploadsQueued": dc.get("uploadsQueued"),
                     "path": dc.get("path"),
                 }
+                if dc.get("uploadsQueued"):
+                    r["uploadFailures"] = failing_uploads(rc_call(sock, "vfs/queue"))
             if bw:
                 r["bwlimit"] = {"rate": bw.get("rate"),
                                 "rx": bw.get("bytesPerSecondRx"),
                                 "tx": bw.get("bytesPerSecondTx")}
         r["rc"] = bool(sock)
 
-        # Queued and in-progress are both the "uploading" state, differing only
-        # in wording. Leaving a queued upload as state "ok" made the row say
-        # "Upload queued" while the hero above it said "all drives up to date".
+        # A file still waiting for its first attempt is "uploading": the hero
+        # must not say every drive is up to date while a save is queued.
+        # A file that has already failed is not that. It is waiting out a
+        # retry, often for minutes, and it will keep doing so until something
+        # outside rclone changes. That outranks a live transfer so one stuck
+        # file is not hidden behind another drive's healthy upload.
         if state == "ok" and r.get("cache"):
             c = r["cache"]
-            if c.get("uploadsInProgress"):
+            failed = r.get("uploadFailures") or []
+            if failed:
+                state, text = "retrying", "Upload failing"
+                last = ((r.get("transfer") or {}).get("lastError") or "").strip()
+                last = " ".join(last.split())
+                if len(last) > 180:
+                    last = last[:177] + "..."
+                reason = (" Last error: %s." % last) if last else ""
+                fault = "%s - %d upload%s failed and will keep retrying.%s" % (
+                    name, len(failed), "" if len(failed) == 1 else "s", reason)
+                fix = "none"
+            elif c.get("uploadsInProgress"):
                 state, text = "uploading", "Uploading"
             elif c.get("uploadsQueued"):
                 state, text = "uploading", "Upload queued"

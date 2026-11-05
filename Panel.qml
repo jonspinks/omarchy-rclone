@@ -45,7 +45,10 @@ Panel {
       return [r.name, r.state, r.stateText, r.faultText, r.fixAction, r.mounted,
               r.responsive, r.unitState, r.rc, q.ok, q.pct, q.consumed, q.total,
               q.trashed, q.stale, c.uploadsInProgress, c.uploadsQueued,
-              c.erroredFiles, (r.bwlimit || {}).rate]
+              c.erroredFiles, (r.bwlimit || {}).rate,
+              (r.uploadFailures || []).map(function(f) {
+                return [f.name, f.tries, f.delay]
+              })]
     }))
   }
   readonly property string aggregate: status.aggregate || "unknown"
@@ -53,7 +56,7 @@ Panel {
   readonly property bool rcOn: status.rc === true
   readonly property var disk: status.disk || null
 
-  readonly property var faultKinds: ["auth", "clock", "blocked", "failed", "hung", "readonly", "full", "orphaned"]
+  readonly property var faultKinds: ["auth", "clock", "blocked", "failed", "hung", "readonly", "full", "orphaned", "retrying"]
 
   // Rows for remotes in rclone.conf that have no mount unit yet. They are
   // listed, but they are not drives: the helper leaves them out of the
@@ -128,6 +131,7 @@ Panel {
     if (root.aggregate === "readonly") return "A drive is read-only"
     if (root.aggregate === "full") return "Storage full"
     if (root.aggregate === "failed") return "A drive is failing"
+    if (root.aggregate === "retrying") return "Upload failing"
     if (root.aggregate === "uploading") return "Uploading"
     if (root.aggregate === "throttled") return "Throttled by provider"
     if (root.aggregate === "starting") return "Starting"
@@ -154,6 +158,7 @@ Panel {
     if (root.aggregate === "readonly") return "READ-ONLY"
     if (root.aggregate === "full") return "STORAGE FULL"
     if (root.aggregate === "failed") return "MOUNT FAILING"
+    if (root.aggregate === "retrying") return "UPLOAD FAILING"
     return ""
   }
 
@@ -488,8 +493,10 @@ Panel {
                   text: remoteBlock.modelData.stateText || ""
                   elide: Text.ElideRight
                   textFormat: Text.PlainText
-                  opacity: 0.6
-                  color: root.bar ? root.bar.foreground : Color.foreground
+                  opacity: remoteBlock.modelData.state === "retrying" ? 1.0 : 0.6
+                  color: remoteBlock.modelData.state === "retrying"
+                    ? (root.bar ? root.bar.urgent : Color.urgent)
+                    : (root.bar ? root.bar.foreground : Color.foreground)
                   font.family: root.bar ? root.bar.fontFamily : Style.font.family
                   font.pixelSize: Style.font.caption
                 }
@@ -617,9 +624,12 @@ Panel {
                            || (remoteBlock.modelData.cache.uploadsQueued > 0))
               text: {
                 var c = remoteBlock.modelData.cache || {}
+                var failed = (remoteBlock.modelData.uploadFailures || []).length
                 var bits = []
                 if (c.uploadsInProgress) bits.push(c.uploadsInProgress + " uploading")
-                if (c.uploadsQueued) bits.push(c.uploadsQueued + " queued")
+                if (failed) bits.push(failed + " failed")
+                var waiting = (c.uploadsQueued || 0) - failed
+                if (waiting > 0) bits.push(waiting + " queued")
                 // No throughput here on purpose: rclone exposes only a
                 // session-wide average for a mount, which read as a current
                 // speed and sat contradicting the 1 MiB/s limit beside it.
@@ -628,6 +638,21 @@ Panel {
               textFormat: Text.PlainText
               opacity: 0.6
               color: root.bar ? root.bar.foreground : Color.foreground
+              font.family: root.bar ? root.bar.fontFamily : Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+
+            Text {
+              width: parent.width
+              visible: (remoteBlock.modelData.uploadFailures || []).length > 0
+              text: (remoteBlock.modelData.uploadFailures || []).map(function(f) {
+                var mins = Math.round((f.delay || 0) / 60)
+                var when = mins >= 1 ? ("retries every " + mins + " min") : "retrying soon"
+                return (f.name || "a file") + " — failed " + f.tries + " times, " + when
+              }).join("\n")
+              wrapMode: Text.WordWrap
+              textFormat: Text.PlainText
+              color: root.bar ? root.bar.urgent : Color.urgent
               font.family: root.bar ? root.bar.fontFamily : Style.font.family
               font.pixelSize: Style.font.caption
             }
