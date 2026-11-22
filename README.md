@@ -99,7 +99,9 @@ Three of those exist because the obvious signal lies:
 
 - **Not responding.** A SIGSTOPped rclone still reports `ActiveState=active` and
   still appears in `/proc/mounts`. Only IO reveals it, so the helper spends a
-  `statfs` with a hard timeout per mounted drive.
+  `statfs` with a hard timeout per mounted drive. A probe that sticks in the
+  kernel is not started again until that one returns, so a dead mount cannot
+  pile up blocked processes.
 - **Cannot start** vs **Stopped.** systemd records a failed
   `AssertPathIsDirectory` in `AssertResult`, leaving `Result=success` and the
   unit `inactive/dead` — byte-identical to a drive you switched off. Telling
@@ -126,9 +128,11 @@ a notification until it has held for two consecutive polls.
 **Reconnecting must stop the unit first.** `rclone config reconnect` rewrites
 `~/.config/rclone/rclone.conf` while the restart loop is re-reading it every ten
 seconds — a read-during-rewrite race on the only credential store on the
-machine. The Sign in button runs `stop`, then reconnect, then `reset-failed`,
-then `start`, in a visible terminal so the browser OAuth has somewhere to
-report to.
+machine. The Sign in button runs `stop`, then reconnect, then `reset-failed`
+and `start`, in a visible terminal so the browser OAuth has somewhere to
+report to. If stop or reconnect fails, it stops there: the mount is not
+started on the old credentials, and the terminal reports the failure instead
+of Done.
 
 ## Install
 

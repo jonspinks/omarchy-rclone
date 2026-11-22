@@ -15,6 +15,8 @@ obvious sources lie:
   * `ActiveState=active` does not mean the mount works. A SIGSTOPped rclone still
     reports active and still appears in /proc/mounts; only IO on the mountpoint
     reveals it, which is why `responsive` costs a statfs with a hard timeout.
+    That call can sleep uninterruptibly in the kernel, where no signal reaps it,
+    so a probe that is still running is left alone instead of joined by another.
   * `Result=success` + inactive/dead does not mean the user stopped it. systemd
     records a failed AssertPathIsDirectory in AssertResult, leaving Result at
     success -- so a mount that CANNOT start is byte-identical to one deliberately
@@ -70,14 +72,17 @@ Exit status is always 0 with valid JSON on stdout; the widget must never have to
 reason about a failed helper.
 """
 
+import fcntl
+import hashlib
 import json
 import os
 import re
 import selectors
+import signal
 import stat
 import subprocess
-import tempfile
 import sys
+import tempfile
 import time
 
 HOME = os.path.expanduser("~")
@@ -325,36 +330,304 @@ def proc_mounts():
     return out
 
 
-def dir_exists(path):
-    """`test -d` behind a hard timeout.
+def _proc_identity(pid):
+    """(state, starttime) from /proc, or None if the pid is gone.
 
-    os.path.isdir() on a wedged FUSE mountpoint blocks in uninterruptible
-    kernel sleep and never returns -- which would hang the very poll whose job
-    is to detect that the mount is wedged, freezing the widget on stale data
-    forever. Same reasoning as responsive() below; same hammer.
+    starttime is what makes the pid file safe across reuse: the kernel does not
+    recycle a pid until the process is reaped, and the new one gets a new
+    starttime. Field 22 of /proc/pid/stat, which is the 20th field after comm.
     """
     try:
-        p = subprocess.run(
-            ["timeout", "-s", "KILL", str(STATFS_TIMEOUT_SEC), "test", "-d", path],
-            capture_output=True, timeout=STATFS_TIMEOUT_SEC + 2)
-        return p.returncode == 0
-    except Exception:
+        fd = os.open("/proc/%d/stat" % pid, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        raw = os.read(fd, 4096).decode(errors="replace")
+    finally:
+        os.close(fd)
+    end = raw.rfind(")")
+    if end < 0:
+        return None
+    fields = raw[end + 2:].split()
+    if len(fields) < 20 or not fields[19].isdigit():
+        return None
+    return fields[0], fields[19]
+
+
+def _probe_blocked(pid, starttime):
+    """True when this exact process is still alive and not a zombie.
+
+    Z is an exited probe waiting to be reaped, not a call stuck in the kernel.
+    """
+    ident = _proc_identity(pid)
+    if ident is None:
         return False
+    state, current = ident
+    if state in ("Z", "X"):
+        return False
+    return current == starttime
+
+
+def _read_probe_record(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        raw = os.read(fd, 4096)
+    finally:
+        os.close(fd)
+    try:
+        rec = json.loads(raw)
+    except Exception:
+        return None
+    pid = rec.get("pid")
+    start = rec.get("starttime")
+    if isinstance(pid, int) and pid > 0 and isinstance(start, str) and start.isdigit():
+        return pid, start
+    return None
+
+
+def _write_probe_record(path, pid, starttime):
+    d = os.path.dirname(path)
+    try:
+        fd, tmp = tempfile.mkstemp(dir=d, prefix=".probe.", suffix=".tmp")
+    except OSError:
+        return False
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump({"pid": pid, "starttime": starttime}, f)
+        # Never follow a symlink onto somewhere else; this directory is ours.
+        try:
+            if stat.S_ISLNK(os.lstat(path).st_mode):
+                os.unlink(path)
+        except FileNotFoundError:
+            pass
+        os.replace(tmp, path)
+        return True
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def _unlink_file(path):
+    try:
+        if stat.S_ISREG(os.lstat(path).st_mode):
+            os.unlink(path)
+    except OSError:
+        pass
+
+
+def _spawn_probe(argv):
+    """Fork the probe as a direct child in its own session. Return its pid.
+
+    It has to be the child we record, not the grandchild of `timeout(1)`.
+    Killing `timeout` reaps `timeout` and orphans `stat`, and a `stat` blocked
+    in the kernel stays blocked. The next poll would then start another.
+    """
+    pid = os.fork()
+    if pid != 0:
+        return pid
+    try:
+        os.setsid()
+        # Drop the lock fd and anything else before exec. A probe that then
+        # sticks in D state must not keep the flock, or every later poll would
+        # skip the mount forever.
+        os.closerange(3, 1 << 20)
+        fd = os.open(os.devnull, os.O_RDWR)
+        os.dup2(fd, 0)
+        os.dup2(fd, 1)
+        os.dup2(fd, 2)
+        if fd > 2:
+            os.close(fd)
+        os.execvp(argv[0], argv)
+    finally:
+        os._exit(127)
+
+
+def _try_reap(pid):
+    """Exit code if our child has finished, else None. Never blocks."""
+    while True:
+        try:
+            wpid, status = os.waitpid(pid, os.WNOHANG)
+        except ChildProcessError:
+            return None
+        except InterruptedError:
+            continue
+        if wpid == 0:
+            return None
+        return os.waitstatus_to_exitcode(status)
+
+
+def _abandon_untracked(pid):
+    """Best effort when we could not record the pid. A D-state child may survive."""
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+    grace = time.monotonic() + 0.2
+    while time.monotonic() < grace:
+        if _try_reap(pid) is not None:
+            return
+        time.sleep(0.02)
+
+
+def _probe_paths(path):
+    d = state_dir()
+    if not d:
+        return None, None, None
+    digest = hashlib.sha256(os.fsencode(path)).hexdigest()[:32]
+    base = os.path.join(d, "probe-" + digest)
+    return d, base + ".lock", base + ".json"
+
+
+def fs_probe(path, argv):
+    """'ok', 'failed', 'stuck', or 'skipped'.
+
+    One filesystem probe per mount path. `test -d` and `stat -f` both enter the
+    mount, and on a wedged FUSE daemon they sleep in uninterruptible kernel
+    state: SIGKILL is queued and the process does not go away until the daemon
+    answers or the mount is torn down. `timeout(1)` cannot reap that process,
+    because it is `timeout`'s child; killing `timeout` orphans it, and the next
+    poll starts a fresh one. Those pile up for as long as the mount is wedged.
+
+    The probe is forked directly and recorded as pid + starttime. While that
+    pid is still alive, this returns 'stuck' and does not start another. A
+    probe that merely runs long is killed and reaped, and counts as 'failed'.
+    'skipped' means we could not run one (no state directory, or another poll
+    already holds this mount's probe). This process exits at the end of the
+    poll, so a probe that unblocks later is reaped by init.
+    """
+    try:
+        return _fs_probe(path, argv)
+    except Exception:
+        return "skipped"
+
+
+def _fs_probe(path, argv):
+    _d, lock_path, rec_path = _probe_paths(path)
+    if lock_path is None:
+        return "skipped"
+    try:
+        lock_fd = os.open(
+            lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return "skipped"
+    try:
+        try:
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            return "skipped"
+        try:
+            os.fchmod(lock_fd, 0o600)
+            return _fs_probe_locked(rec_path, argv)
+        finally:
+            fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
+
+
+def _fs_probe_locked(rec_path, argv):
+    existing = _read_probe_record(rec_path)
+    if existing and _probe_blocked(*existing):
+        return "stuck"
+    _unlink_file(rec_path)
+
+    pid = _spawn_probe(argv)
+    # Once the pid has been reaped, or written down so a later poll owns it,
+    # this process must not signal it again: the pid can already have been reused.
+    hands_off = False
+    try:
+        starttime = None
+        for _ in range(50):
+            ident = _proc_identity(pid)
+            if ident and ident[1]:
+                starttime = ident[1]
+                break
+            # Exited before /proc was readable: reap and use that result.
+            done = _try_reap(pid)
+            if done is not None:
+                hands_off = True
+                return "ok" if done == 0 else "failed"
+            time.sleep(0.01)
+        if not starttime:
+            return "skipped"
+        if not _write_probe_record(rec_path, pid, starttime):
+            return "skipped"
+        hands_off = True
+
+        deadline = time.monotonic() + STATFS_TIMEOUT_SEC
+        while True:
+            done = _try_reap(pid)
+            if done is not None:
+                _unlink_file(rec_path)
+                return "ok" if done == 0 else "failed"
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(0.05)
+
+        # SIGKILL reaps a slow-but-alive process. It does not reap one blocked
+        # in a FUSE syscall; that pid stays in the record for the next poll.
+        if not _probe_blocked(pid, starttime):
+            done = _try_reap(pid)
+            _unlink_file(rec_path)
+            return "ok" if done == 0 else "failed"
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+        grace = time.monotonic() + 0.2
+        while True:
+            done = _try_reap(pid)
+            if done is not None:
+                _unlink_file(rec_path)
+                return "ok" if done == 0 else "failed"
+            if time.monotonic() >= grace:
+                break
+            time.sleep(0.02)
+        if not _probe_blocked(pid, starttime):
+            done = _try_reap(pid)
+            _unlink_file(rec_path)
+            return "ok" if done == 0 else "failed"
+        return "stuck"
+    finally:
+        if not hands_off:
+            _abandon_untracked(pid)
+
+
+def dir_exists(path):
+    """True / False / None(unknown).
+
+    None is a probe we could not finish, not evidence that the directory is
+    missing: a wedged mount must not be offered "create the folder".
+    """
+    result = fs_probe(path, ["test", "-d", path])
+    if result == "ok":
+        return True
+    if result == "failed":
+        return False
+    return None
 
 
 def responsive(path):
     """True / False / None(unknown).
 
-    `stat -f` touches the filesystem; a wedged rclone never answers, so the
-    timeout is the entire point. SIGKILL because a stuck FUSE call ignores TERM.
+    False covers a failed statfs, and a filesystem probe that is still blocked
+    in the kernel. Either way the mount is not answering. None means we did not
+    run one. Opening the mount is hidden on False, because that open would hang
+    the same way.
     """
-    try:
-        p = subprocess.run(
-            ["timeout", "-s", "KILL", str(STATFS_TIMEOUT_SEC), "stat", "-f", "--", path],
-            capture_output=True, text=True, timeout=STATFS_TIMEOUT_SEC + 2)
-        return p.returncode == 0
-    except Exception:
+    result = fs_probe(path, ["stat", "-f", "--", path])
+    if result == "ok":
+        return True
+    if result == "skipped":
         return None
+    return False
 
 
 def journal_tail(unit, invocation=None, since="-15min", lines=300):
@@ -544,7 +817,8 @@ def classify(r, prev, now_mono):
     # as "Cannot start" with no remedy. They only carry a verdict once a start
     # has actually been attempted, which InactiveExitTimestampMonotonic marks.
     if r["everStarted"] and (r["assertResult"] == "no" or r["conditionResult"] == "no"):
-        if not r["dirExists"]:
+        # None means the probe did not finish. That is not "the folder is missing".
+        if r["dirExists"] is False:
             return ("blocked", "Cannot start",
                     "%s - %s is missing, so the mount cannot start." % (name, r["path"]),
                     "mkdir")
@@ -668,6 +942,8 @@ def main():
             "result": p.get("Result", ""), "assertResult": p.get("AssertResult", ""),
             "conditionResult": p.get("ConditionResult", ""),
             "restarts": restarts, "statusText": p.get("StatusText", ""),
+            # One probe in flight for this path. A later poll does not start
+            # another while that one is blocked in the kernel; see fs_probe.
             "dirExists": dir_exists(path),
             "mounted": mounted, "readOnly": read_only,
             "responsive": responsive(path) if mounted else None,

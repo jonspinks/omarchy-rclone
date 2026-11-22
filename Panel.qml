@@ -266,17 +266,23 @@ Panel {
   // reconnect` rewrites. Reconnecting under a live restart loop is a
   // read-during-rewrite race on the only credential store on the machine.
   //
+  // Stop the chain when stop or reconnect fails. Continuing would start the
+  // mount again on the credentials that just failed. The launcher runs this
+  // command and then prints Done or Failed from its exit status, so the
+  // command must not call `exit` (that skips the Done line) and must not end
+  // in `read` or an unconditional "Done" (that reports success on failure).
+  //
   // The whole chain runs in the visible terminal, so completion needs no
   // polling here: the browser OAuth takes 30-120s, far longer than any settle
   // timer would wait, and the ordinary poll picks the result up when it lands.
   function reconnectCommand(name) {
     var u = Util.shellQuote(root.unitFor(name))
     var r = Util.shellQuote(name + ":")
-    return "systemctl --user stop " + u + "; " +
-           "rclone config reconnect " + r + "; " +
-           "systemctl --user reset-failed " + u + "; " +
-           "systemctl --user start " + u + "; " +
-           "echo; echo 'Done — you can close this window.'; read -n 1 -s"
+    return "{ systemctl --user stop " + u +
+           " || { echo 'Could not stop the mount. Sign-in was not started.'; false; }; } && " +
+           "{ rclone config reconnect " + r +
+           " || { echo 'Sign-in did not finish. The mount was left stopped.'; false; }; } && " +
+           "{ systemctl --user reset-failed " + u + "; systemctl --user start " + u + "; }"
   }
 
   function runAction(name, action) {
