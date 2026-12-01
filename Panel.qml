@@ -1,4 +1,5 @@
 import QtQuick
+import QtQuick.Controls
 import QtQuick.Layouts
 import Quickshell
 import Quickshell.Io
@@ -115,6 +116,50 @@ Panel {
     if (q.trashed > 1048576) line += ", including " + root.humanBytes(q.trashed) + " in the bin"
     if (q.stale && q.ageSec) line += " — as of " + Math.round(q.ageSec / 60) + "m ago"
     return line
+  }
+
+  // Short form for the drive row: one decimal only under 10, so the size
+  // reads at a glance and the row stays on one line beside the meter.
+  function shortBytes(n) {
+    var b = Number(n)
+    if (!isFinite(b) || b < 0) return "—"
+    var units = [["TiB", 1099511627776], ["GiB", 1073741824], ["MiB", 1048576], ["KiB", 1024]]
+    for (var i = 0; i < units.length; i++) {
+      if (b >= units[i][1]) {
+        var v = b / units[i][1]
+        return (v < 10 ? v.toFixed(1) : Math.round(v)) + " " + units[i][0]
+      }
+    }
+    return b + " B"
+  }
+
+  function shortQuota(q) {
+    if (!q || q.ok !== true || q.total === undefined) return ""
+    var c = (q.consumed !== undefined && q.consumed !== null) ? q.consumed : q.used
+    return root.shortBytes(c) + " of " + root.shortBytes(q.total)
+  }
+
+  // "1 uploading · 3 queued". No throughput on purpose: rclone exposes only a
+  // session-wide average for a mount, which read as a current speed and sat
+  // contradicting the 1 MiB/s limit beside it.
+  function activityLine(r) {
+    var c = r.cache || {}
+    var failed = (r.uploadFailures || []).length
+    var bits = []
+    if (c.uploadsInProgress) bits.push(c.uploadsInProgress + " uploading")
+    if (failed) bits.push(failed + " failed")
+    var waiting = (c.uploadsQueued || 0) - failed
+    if (waiting > 0) bits.push(waiting + " queued")
+    return bits.join(" · ")
+  }
+
+  // Everything the compact row leaves out, for hovering it.
+  function rowTooltip(r) {
+    var lines = [r.name + " — " + (r.stateText || r.state)]
+    var quota = root.quotaLine(r.quota, true)
+    if (quota) lines.push(quota[0].toUpperCase() + quota.slice(1))
+    if (r.path) lines.push(r.path)
+    return lines.join("\n")
   }
 
   function headline() {
@@ -371,7 +416,7 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(400))
+    contentWidth: panel.fittedContentWidth(Style.space(420))
     contentHeight: panel.fittedContentHeight(column.implicitHeight)
 
     PanelKeyCatcher {
@@ -442,8 +487,29 @@ Panel {
           }
         }
 
-        Repeater {
+        // A ListView capped like stock's Bluetooth list: a handful of drives
+        // fit without scrolling, and a long list scrolls instead of running
+        // the panel off the screen.
+        ListView {
+          id: driveList
+          width: parent.width
+          height: Math.min(contentHeight, Style.space(440))
+          spacing: Style.space(8)
+          clip: true
+          boundsBehavior: Flickable.StopAtBounds
+          interactive: contentHeight > height
+          ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
           model: root.remotes
+
+          // The widest short quota there can be, so every row's meter ends in
+          // the same place whatever its drive's size.
+          TextMetrics {
+            id: usageMetrics
+            text: "000 GiB of 0.0 TiB"
+            font.family: root.bar ? root.bar.fontFamily : Style.font.family
+            font.pixelSize: Style.font.caption
+          }
 
           delegate: Column {
             id: remoteBlock
@@ -451,16 +517,24 @@ Panel {
             required property int index
             readonly property var q: modelData.quota || {}
             readonly property bool quotaOk: q.ok === true && q.pct !== null && q.pct !== undefined
+            // Healthy and idle is the common case: the hero already says
+            // "All drives up to date", so the row shows only the space used.
+            readonly property bool quiet: modelData.state === "ok"
 
-            width: column.width
-            spacing: Style.space(6)
+            width: ListView.view.width - (driveList.interactive ? Style.space(10) : 0)
+            spacing: Style.space(5)
 
-            PanelSeparator { width: parent.width; visible: remoteBlock.index > 0 }
+            // Hovering the name or the usage line shows what the compact row
+            // leaves out; the action buttons keep their own tooltips.
+            PanelToolTip {
+              visible: nameHover.hovered || usageHover.hovered
+              text: root.rowTooltip(remoteBlock.modelData)
+            }
 
-            // header: icon, name, state
+            // icon, name, actions
             Item {
               width: parent.width
-              implicitHeight: Math.max(nameCol.implicitHeight, actions.implicitHeight)
+              implicitHeight: Math.max(nameText.implicitHeight, actions.implicitHeight)
 
               RcloneIcon {
                 id: rowIcon
@@ -475,37 +549,40 @@ Panel {
                 opacity: root.dimFor(remoteBlock.modelData.state)
               }
 
-              Column {
-                id: nameCol
+              Text {
+                id: nameText
                 anchors.left: rowIcon.right
                 anchors.leftMargin: Style.space(10)
+                anchors.right: usage.left
+                anchors.rightMargin: Style.space(8)
+                anchors.verticalCenter: parent.verticalCenter
+                text: remoteBlock.modelData.name
+                elide: Text.ElideRight
+                textFormat: Text.PlainText
+                color: root.bar ? root.bar.foreground : Color.foreground
+                font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                font.pixelSize: Style.font.bodySmall
+
+                HoverHandler { id: nameHover }
+              }
+
+              Text {
+                id: usage
+                width: Math.ceil(usageMetrics.advanceWidth)
+                horizontalAlignment: Text.AlignRight
                 anchors.right: actions.left
                 anchors.rightMargin: Style.space(8)
                 anchors.verticalCenter: parent.verticalCenter
-                spacing: Style.space(1)
+                text: root.shortQuota(remoteBlock.q)
+                textFormat: Text.PlainText
+                opacity: 0.6
+                color: (remoteBlock.q.pct >= 90)
+                  ? (root.bar ? root.bar.urgent : Color.urgent)
+                  : (root.bar ? root.bar.foreground : Color.foreground)
+                font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                font.pixelSize: Style.font.caption
 
-                Text {
-                  width: parent.width
-                  text: remoteBlock.modelData.name
-                  elide: Text.ElideRight
-                  textFormat: Text.PlainText
-                  color: root.bar ? root.bar.foreground : Color.foreground
-                  font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                  font.pixelSize: Style.font.bodySmall
-                }
-
-                Text {
-                  width: parent.width
-                  text: remoteBlock.modelData.stateText || ""
-                  elide: Text.ElideRight
-                  textFormat: Text.PlainText
-                  opacity: remoteBlock.modelData.state === "retrying" ? 1.0 : 0.6
-                  color: remoteBlock.modelData.state === "retrying"
-                    ? (root.bar ? root.bar.urgent : Color.urgent)
-                    : (root.bar ? root.bar.foreground : Color.foreground)
-                  font.family: root.bar ? root.bar.fontFamily : Style.font.family
-                  font.pixelSize: Style.font.caption
-                }
+                HoverHandler { id: usageHover }
               }
 
               Row {
@@ -584,15 +661,20 @@ Panel {
               }
             }
 
-            // storage meter
-            Column {
-              width: parent.width
-              spacing: Style.space(3)
-              visible: remoteBlock.quotaOk
+            // Second line, under the name: the meter, or what is happening
+            // when the drive is anything but up to date.
+            Item {
+              x: nameText.x
+              width: parent.width - x
+              implicitHeight: remoteBlock.quiet ? meter.height : stateText.implicitHeight
 
               Item {
-                width: parent.width
-                implicitHeight: Style.space(4)
+                id: meter
+                visible: remoteBlock.quiet
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                height: Style.space(3)
 
                 Rectangle {
                   anchors.fill: parent
@@ -602,6 +684,7 @@ Panel {
 
                 Rectangle {
                   height: parent.height
+                  visible: remoteBlock.quotaOk
                   width: parent.width * Math.max(0, Math.min(1, (remoteBlock.q.pct || 0) / 100))
                   radius: height / 2
                   color: (remoteBlock.q.pct >= 90)
@@ -611,36 +694,36 @@ Panel {
               }
 
               Text {
-                width: parent.width
-                text: root.quotaLine(remoteBlock.q, true)
-                wrapMode: Text.WordWrap
+                id: stateText
+                visible: !remoteBlock.quiet
+                anchors.left: parent.left
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                // An uploading drive says how much, rather than "Uploading"
+                // here and the counts on a line of their own.
+                text: (remoteBlock.modelData.state === "uploading" && root.activityLine(remoteBlock.modelData))
+                  || remoteBlock.modelData.stateText || ""
+                elide: Text.ElideRight
                 textFormat: Text.PlainText
-                opacity: 0.6
-                color: root.bar ? root.bar.foreground : Color.foreground
+                opacity: remoteBlock.modelData.state === "retrying" ? 1.0 : 0.6
+                color: remoteBlock.modelData.state === "retrying"
+                  ? (root.bar ? root.bar.urgent : Color.urgent)
+                  : (root.bar ? root.bar.foreground : Color.foreground)
                 font.family: root.bar ? root.bar.fontFamily : Style.font.family
                 font.pixelSize: Style.font.caption
               }
+
             }
 
             // transfer activity — only when the rc socket is present
             Text {
               width: parent.width
-              visible: !!remoteBlock.modelData.cache
+              leftPadding: nameText.x
+              visible: remoteBlock.modelData.state !== "uploading"
+                       && !!remoteBlock.modelData.cache
                        && ((remoteBlock.modelData.cache.uploadsInProgress > 0)
                            || (remoteBlock.modelData.cache.uploadsQueued > 0))
-              text: {
-                var c = remoteBlock.modelData.cache || {}
-                var failed = (remoteBlock.modelData.uploadFailures || []).length
-                var bits = []
-                if (c.uploadsInProgress) bits.push(c.uploadsInProgress + " uploading")
-                if (failed) bits.push(failed + " failed")
-                var waiting = (c.uploadsQueued || 0) - failed
-                if (waiting > 0) bits.push(waiting + " queued")
-                // No throughput here on purpose: rclone exposes only a
-                // session-wide average for a mount, which read as a current
-                // speed and sat contradicting the 1 MiB/s limit beside it.
-                return bits.join(" · ")
-              }
+              text: root.activityLine(remoteBlock.modelData)
               textFormat: Text.PlainText
               opacity: 0.6
               color: root.bar ? root.bar.foreground : Color.foreground
@@ -650,6 +733,7 @@ Panel {
 
             Text {
               width: parent.width
+              leftPadding: nameText.x
               visible: (remoteBlock.modelData.uploadFailures || []).length > 0
               text: (remoteBlock.modelData.uploadFailures || []).map(function(f) {
                 var mins = Math.round((f.delay || 0) / 60)
@@ -665,6 +749,7 @@ Panel {
 
             Text {
               width: parent.width
+              leftPadding: nameText.x
               visible: !!remoteBlock.modelData.cache && remoteBlock.modelData.cache.erroredFiles > 0
               // Guarded rather than relying on `visible`: QML evaluates every
               // binding regardless of visibility, so an unguarded dereference
@@ -680,6 +765,7 @@ Panel {
 
             Text {
               width: parent.width
+              leftPadding: nameText.x
               visible: !!remoteBlock.modelData.bwlimit && remoteBlock.modelData.bwlimit.rate !== "off"
               text: "Speed limit " + (remoteBlock.modelData.bwlimit ? remoteBlock.modelData.bwlimit.rate : "")
                     + " — until this mount restarts"

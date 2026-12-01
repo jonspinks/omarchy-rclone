@@ -19,10 +19,12 @@ only changes shape or gets a badge when a drive actually needs you.
 
 ![The cloud in the bar: syncing, and needing you](screenshots/1-the-cloud.png)
 
-**Every drive at a glance.** Click it for each drive's state, and how much of
-your storage it's using, with the recycle bin counted properly. You also see
-the free space on *this* computer, which is the number that runs out first
-when rclone keeps a local cache.
+**Every drive at a glance.** Click it and each drive gets one line: its name,
+how much of your storage it's using (with the recycle bin counted properly),
+and a bar. A drive that's fine stays that short, so ten or so drives fit;
+past that the list scrolls. Hover a drive for the details. You also see the
+free space on *this* computer, which is the number that runs out first when
+rclone keeps a local cache.
 
 ![All drives healthy, one uploading with three files queued](screenshots/2-syncing.png)
 
@@ -65,9 +67,11 @@ Note this font ships an older MDI subset with no outline upload/download variant
 (`F1B0x` is absent entirely), which is why activity is an arrow composited into
 the cloud's hollow interior rather than a different glyph.
 
-**In the panel** — per drive: state, storage meter with the recycle bin
-accounted for, and contextual actions (the mount path appears in each action's
-tooltip rather than as a row of its own). Below that, free space on
+**In the panel** — per drive, one compact row: name, space used, a storage
+meter with the recycle bin accounted for, and contextual actions. A drive that
+isn't up to date shows its state (or its upload counts) in place of the meter.
+Hovering the name shows the state, the full quota (percentage, bin) and the
+mount path. The list scrolls once it passes about eleven drives. Below that, free space on
 *this computer*, which is a different number from account storage and the one
 that bites first with `--vfs-cache-mode full`.
 
