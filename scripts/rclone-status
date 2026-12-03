@@ -424,17 +424,34 @@ def _unlink_file(path):
 
 
 def _spawn_probe(argv):
-    """Fork the probe as a direct child in its own session. Return its pid.
+    """Fork the probe as a direct child in its own session, held at a gate.
+
+    Returns (pid, gate). The child waits on `gate` before it touches the
+    filesystem: `_release_probe(gate)` lets it exec, and closing `gate` makes
+    it exit without running. So the pid is recorded first, and a child whose
+    record could not be written is still killable (it is waiting on a pipe,
+    not blocked in FUSE). HANCORE, marketplace #15227.
 
     It has to be the child we record, not the grandchild of `timeout(1)`.
     Killing `timeout` reaps `timeout` and orphans `stat`, and a `stat` blocked
     in the kernel stays blocked. The next poll would then start another.
     """
+    gate_r, gate_w = os.pipe()  # both close-on-exec
     pid = os.fork()
     if pid != 0:
-        return pid
+        os.close(gate_r)
+        return pid, gate_w
     try:
+        os.close(gate_w)
         os.setsid()
+        while True:
+            try:
+                go = os.read(gate_r, 1)
+                break
+            except InterruptedError:
+                continue
+        if go != b"1":
+            os._exit(127)
         # Drop the lock fd and anything else before exec. A probe that then
         # sticks in D state must not keep the flock, or every later poll would
         # skip the mount forever.
@@ -448,6 +465,16 @@ def _spawn_probe(argv):
         os.execvp(argv[0], argv)
     finally:
         os._exit(127)
+
+
+def _release_probe(gate):
+    """Let a gated probe run. False if it could not be told to."""
+    try:
+        return os.write(gate, b"1") == 1
+    except OSError:
+        return False
+    finally:
+        os.close(gate)
 
 
 def _try_reap(pid):
@@ -465,7 +492,8 @@ def _try_reap(pid):
 
 
 def _abandon_untracked(pid):
-    """Best effort when we could not record the pid. A D-state child may survive."""
+    """Kill and reap a child whose pid was not recorded. It was never released
+    from the gate, so it is waiting on a pipe and cannot be stuck in FUSE."""
     try:
         os.kill(pid, signal.SIGKILL)
     except OSError:
@@ -538,8 +566,9 @@ def _fs_probe_locked(rec_path, argv):
         return "stuck"
     _unlink_file(rec_path)
 
-    pid = _spawn_probe(argv)
-    # Once the pid has been reaped, or written down so a later poll owns it,
+    pid, gate = _spawn_probe(argv)
+    # Until the gate is released the child has not touched the filesystem, so
+    # it can always be killed. Once the pid has been reaped, or written down so a later poll owns it,
     # this process must not signal it again: the pid can already have been reused.
     hands_off = False
     try:
@@ -549,17 +578,30 @@ def _fs_probe_locked(rec_path, argv):
             if ident and ident[1]:
                 starttime = ident[1]
                 break
-            # Exited before /proc was readable: reap and use that result.
-            done = _try_reap(pid)
-            if done is not None:
+            # Gone before it was released (it never ran): reap it.
+            if _try_reap(pid) is not None:
                 hands_off = True
-                return "ok" if done == 0 else "failed"
+                os.close(gate)
+                gate = None
+                return "skipped"
             time.sleep(0.01)
         if not starttime:
             return "skipped"
+        # Record first, then release: a probe that may block in the kernel is
+        # never started unless a later poll can find it.
         if not _write_probe_record(rec_path, pid, starttime):
             return "skipped"
         hands_off = True
+        released = _release_probe(gate)
+        gate = None
+        if not released:
+            # It exits at EOF without running; reap it and drop the record.
+            for _ in range(20):
+                if _try_reap(pid) is not None:
+                    _unlink_file(rec_path)
+                    break
+                time.sleep(0.01)
+            return "skipped"
 
         deadline = time.monotonic() + STATFS_TIMEOUT_SEC
         while True:
@@ -596,6 +638,8 @@ def _fs_probe_locked(rec_path, argv):
             return "ok" if done == 0 else "failed"
         return "stuck"
     finally:
+        if gate is not None:
+            os.close(gate)  # unreleased: the child exits without running
         if not hands_off:
             _abandon_untracked(pid)
 
