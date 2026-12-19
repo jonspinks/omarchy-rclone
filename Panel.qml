@@ -306,6 +306,16 @@ Panel {
 
   function unitFor(name) { return "rclone-mount@" + name + ".service" }
 
+  // The drive's folder as rclone-status reports it: the directory its unit
+  // mounts on, which need not be ~/<name>. Only a path under $HOME is used;
+  // anything else falls back to ~/<name>, as the shipped template has it.
+  function pathFor(name) {
+    var home = Quickshell.env("HOME")
+    var r = root.remotes.find(function(x) { return x.name === name })
+    var p = r && typeof r.path === "string" ? r.path : ""
+    return p.indexOf(home + "/") === 0 && p.indexOf("/../") < 0 ? p : home + "/" + name
+  }
+
   // Stop FIRST. The unit restarts every ~10s while the token is dead, and each
   // start re-reads ~/.config/rclone/rclone.conf -- the same file `config
   // reconnect` rewrites. Reconnecting under a live restart loop is a
@@ -345,11 +355,11 @@ Panel {
     if (action === "start") argv = ["bash", "-lc", "systemctl --user reset-failed " + u + " 2>/dev/null; systemctl --user start " + u]
     else if (action === "stop") argv = ["bash", "-lc", "systemctl --user stop " + u]
     else if (action === "restart") argv = ["bash", "-lc", "systemctl --user reset-failed " + u + " 2>/dev/null; systemctl --user restart " + u]
-    else if (action === "mkdir") argv = ["bash", "-lc", "mkdir -p " + Util.shellQuote(Quickshell.env("HOME") + "/" + name) + " && systemctl --user reset-failed " + u + " 2>/dev/null; systemctl --user start " + u]
+    else if (action === "mkdir") argv = ["bash", "-lc", "mkdir -p -m 700 " + Util.shellQuote(root.pathFor(name)) + " && systemctl --user reset-failed " + u + " 2>/dev/null; systemctl --user start " + u]
     // mkdir -m 700: the unit mounts with --umask 077, and the directory
     // under the mount should not be the one place that is less private.
-    else if (action === "setup") argv = ["bash", "-lc", "mkdir -p -m 700 " + Util.shellQuote(Quickshell.env("HOME") + "/" + name) + " && systemctl --user enable --now " + u]
-    else if (action === "open") argv = ["xdg-open", Quickshell.env("HOME") + "/" + name]
+    else if (action === "setup") argv = ["bash", "-lc", "mkdir -p -m 700 " + Util.shellQuote(root.pathFor(name)) + " && systemctl --user enable --now " + u]
+    else if (action === "open") argv = ["xdg-open", root.pathFor(name)]
     if (!argv) return
 
     root.busy = true
