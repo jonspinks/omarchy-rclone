@@ -162,6 +162,12 @@ mkdir -m 700 ~/GDrive                       # same name as the remote, case incl
 systemctl --user enable --now rclone-mount@GDrive
 ```
 
+**Mounting somewhere else, such as `~/Cloud`:** change `%h/%i` to `%h/Cloud/%i`
+in the template and the drop-in (`AssertPathIsDirectory`, `ExecStart`,
+`ExecStop`), make the directories there, and restart the units. The widget reads
+each unit's mount directory from systemd, so the panel, **Open** and **Set up**
+follow it. Any directory under your home works.
+
 If you already have your own `rclone-mount@.service`, keep it. Any template
 works, as long as it's called `rclone-mount@` and follows the naming rule.
 

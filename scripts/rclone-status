@@ -315,6 +315,35 @@ def unit_props(unit):
     return d
 
 
+def unit_mount_dir(unit):
+    """The directory the unit mounts on, read from its ExecStart: the argument
+    after the remote in `rclone mount <remote>: <dir>`. None unless it is an
+    absolute path under $HOME (the unit file is the user's own, but the panel
+    creates and opens this directory, so nothing outside home is taken)."""
+    rc, out, _ = run(["systemctl", "--user", "show", unit, "-pExecStart"])
+    m = re.search(r"argv\[\]=\S*rclone mount \S+: (\S+)", out or "")
+    if not m:
+        return None
+    path = os.path.normpath(m.group(1))
+    if not os.path.isabs(path) or os.path.commonpath([path, HOME]) != HOME or path == HOME:
+        return None
+    return path
+
+
+def mount_dir(unit, name, mounts):
+    """Where this drive is mounted, or should be: the directory its unit
+    mounts on, so a template that mounts somewhere else (~/Cloud/%i, say) just
+    works. A mount still live at ~/<name> or ~/Cloud/<name> (the unit was
+    changed but not yet restarted) counts as mounted there. With no readable
+    unit, ~/<name>, as the template in systemd/ has it."""
+    declared = unit_mount_dir(unit)
+    candidates = [c for c in (declared, os.path.join(HOME, name), os.path.join(HOME, "Cloud", name)) if c]
+    for c in candidates:
+        if c in mounts:
+            return c
+    return candidates[0]
+
+
 def proc_mounts():
     """mountpoint -> options string, for fuse.rclone mounts only."""
     out = {}
@@ -950,7 +979,7 @@ def main():
         inst = unit[len(UNIT_PREFIX):-len(UNIT_SUFFIX)]
         name = remote_name(inst)
         seen_names.add(name)
-        path = os.path.join(HOME, name)
+        path = mount_dir(unit, name, mounts)
         prev = load_state(name)
         p = unit_props(unit)
 
@@ -1168,8 +1197,8 @@ def main():
     for name in (remotes_cfg or []):
         if name in seen_names:
             continue
-        path = os.path.join(HOME, name)
         safe = SETUP_SAFE_RE.match(name) is not None
+        path = mount_dir(UNIT_PREFIX + name + UNIT_SUFFIX, name, {}) if safe else os.path.join(HOME, name)
         out["remotes"].append({
             "name": name, "unit": UNIT_PREFIX + name + UNIT_SUFFIX, "path": path,
             "unitState": "", "subState": "", "mounted": False, "responsive": None,
